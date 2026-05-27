@@ -1,0 +1,6 @@
+{
+  "name": "AI Food Delivery",
+  "description": "Interactive AI-powered gourmet food delivery platform featuring smart meal planning, custom chef recipe gen, and order tracking.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
