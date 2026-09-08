@@ -7,220 +7,394 @@ import { GOURMET_MENU } from './src/menuData';
 
 dotenv.config();
 
+// Helper to determine AI provider and key
+function getAIConfig() {
+  const rawGrokKey = process.env.GROK_API_KEY || process.env.XAI_API_KEY;
+  const rawGeminiKey = process.env.GEMINI_API_KEY;
+
+  // Check if Gemini key was actually provided with a Grok/xAI key
+  if (rawGeminiKey && rawGeminiKey.startsWith('xai-')) {
+    return { provider: 'grok' as const, key: rawGeminiKey.trim() };
+  }
+
+  if (rawGrokKey && rawGrokKey.trim() !== '') {
+    return { provider: 'grok' as const, key: rawGrokKey.trim() };
+  }
+
+  if (rawGeminiKey && rawGeminiKey.trim() !== '' && rawGeminiKey !== 'MY_GEMINI_API_KEY') {
+    return { provider: 'gemini' as const, key: rawGeminiKey.trim() };
+  }
+
+  return { provider: 'none' as const, key: '' };
+}
+
+// Resilient JSON extractor for LLM output
+function extractJson<T = any>(text: string): T {
+  const cleaned = text
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+      return JSON.parse(cleaned.substring(firstBrace, lastBrace + 1));
+    }
+    const firstBracket = cleaned.indexOf('[');
+    const lastBracket = cleaned.lastIndexOf(']');
+    if (firstBracket !== -1 && lastBracket !== -1 && lastBracket > firstBracket) {
+      return JSON.parse(cleaned.substring(firstBracket, lastBracket + 1));
+    }
+    throw new Error(`Failed to parse AI JSON output: ${text.slice(0, 150)}...`);
+  }
+}
+
+// Universal AI Caller supporting Grok (xAI) and Gemini (@google/genai)
+async function executeAICall(params: {
+  systemPrompt: string;
+  userPrompt: string;
+  jsonSchemaGemini?: any;
+  temperature?: number;
+}): Promise<string> {
+  const { provider, key } = getAIConfig();
+
+  if (provider === 'none') {
+    throw new Error(
+      'No AI API Key found. Please set GROK_API_KEY (from console.x.ai) or GEMINI_API_KEY in your Render environment variables or AI Studio settings.'
+    );
+  }
+
+  // 1. CALL GROK (xAI API)
+  if (provider === 'grok') {
+    const modelsToTry = ['grok-2-latest', 'grok-beta', 'grok-2'];
+    let lastError: any = null;
+
+    for (const model of modelsToTry) {
+      try {
+        const response = await fetch('https://api.x.ai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${key}`,
+          },
+          body: JSON.stringify({
+            model,
+            messages: [
+              {
+                role: 'system',
+                content: `${params.systemPrompt}\n\nIMPORTANT: You MUST respond ONLY with valid JSON. Do not include markdown wraps or extra commentary outside the JSON object.`,
+              },
+              { role: 'user', content: params.userPrompt },
+            ],
+            temperature: params.temperature ?? 0.7,
+          }),
+        });
+
+        if (!response.ok) {
+          const errText = await response.text();
+          throw new Error(`Grok API error (${response.status}): ${errText}`);
+        }
+
+        const data = await response.json();
+        const content = data.choices?.[0]?.message?.content;
+        if (!content) {
+          throw new Error('Empty response from Grok API');
+        }
+        return content;
+      } catch (err: any) {
+        lastError = err;
+        console.warn(`Attempt with Grok model ${model} failed, checking alternatives...`, err.message);
+      }
+    }
+    throw lastError || new Error('Grok API invocation failed across all model attempts');
+  }
+
+  // 2. CALL GEMINI (@google/genai)
+  const ai = new GoogleGenAI({
+    apiKey: key,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build-bawarchi',
+      },
+    },
+  });
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-2.5-flash',
+    contents: params.userPrompt,
+    config: {
+      systemInstruction: `${params.systemPrompt}\nReturn STRICT JSON only.`,
+      responseMimeType: 'application/json',
+      responseSchema: params.jsonSchemaGemini,
+      temperature: params.temperature ?? 0.7,
+    },
+  });
+
+  const text = response.text;
+  if (!text) {
+    throw new Error('Empty response returned by Gemini model');
+  }
+  return text;
+}
+
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  // Bound to Render's dynamic PORT or default 3000
+  const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
   app.use(express.json());
 
-  // Safe lazy initializer for Gemini API Client
-  const getGeminiClient = () => {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-      throw new Error('GEMINI_API_KEY is missing or unconfigured. Please configure it in the AI Studio Settings > Secrets panel.');
-    }
-    return new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
+  // Health check endpoint for Render & container monitoring
+  app.get('/api/health', (_req: Request, res: Response) => {
+    const { provider } = getAIConfig();
+    res.json({
+      status: 'ok',
+      service: 'Dawat Gourmet Rasoi Engine',
+      aiProvider: provider,
+      environment: process.env.NODE_ENV || 'development',
+      port: PORT,
     });
-  };
+  });
 
-  // API 1: Get Standard Menu Items
-  app.get('/api/menu', (req: Request, res: Response) => {
+  // API 1: Menu Items List
+  app.get('/api/menu', (_req: Request, res: Response) => {
     res.json(GOURMET_MENU);
   });
 
-  // API 2: AI Meal Planner (Custom meal suggestions based on preferences)
-  app.post('/api/gemini/plan', async (req: Request, res: Response) => {
+  // API 2: Bawarchi AI Meal Planner
+  const handleMealPlan = async (req: Request, res: Response) => {
     const { diet, calories, mood, allergies } = req.body;
 
     try {
-      const ai = getGeminiClient();
-      const allergyPhrase = allergies && allergies.length > 0 
-        ? `STRICTLY avoid the following allergens: ${allergies.join(', ')}.` 
+      const systemPrompt = `You are Ustaad Bawarchi, an authentic Indian Master Chef and holistic nutritionist specializing in royal Awadhi, Mughlai, Punjabi, South Indian, and modern Desi gastronomy.
+You curate 3 mouth-watering, authentic Indian meals or thalis customized to the user's appetite, health goals, and mood.
+Always use authentic Indian culinary language (e.g. dum pukht, clay tandoor, pure desi ghee, slow-simmered, saffron basmati, kasuri methi, aromatic whole spices, tempered dal tadka).
+Include authentic vegetarian, jain, or non-vegetarian options as requested.
+Output MUST be valid JSON with a "recommendations" array.
+
+Expected JSON Structure:
+{
+  "recommendations": [
+    {
+      "id": "ai-plan-1",
+      "name": "Full Indian Dish or Thali Name (with Hindi name in brackets if appropriate)",
+      "price": 329,
+      "description": "Sensory, rich description detailing cooking techniques, spices, textures and side accompaniments",
+      "calories": 650,
+      "rating": 4.95,
+      "prepTime": 18,
+      "tags": ["Desi Ghee", "High Protein", "Clay Tandoor"],
+      "ingredients": ["Aged Basmati", "Malai Paneer", "Desi Ghee", "Kashmiri Mirch", "Saffron"],
+      "remarks": "Warm, personal chef note from Ustaad Bawarchi explaining why this satisfies their mood and diet."
+    }
+  ]
+}`;
+
+      const allergyPhrase = allergies && allergies.length > 0
+        ? `STRICTLY avoid the following allergens/ingredients: ${allergies.join(', ')}.`
         : '';
-        
-      const prompt = `You are an elite Michelin-star personal chef and nutritionist.
-Recommend 3 highly personalized, creative culinary creations (meals or full dynamic sets) fitting the user's criteria.
-Remember to actively include diverse and vibrant Indian dining options and recipes (utilizing paneer, makhani gravies, tandoori spices, aromatic basmati biryanis, and street-food chaats) as beautiful gourmet recommendations.
 
-User Criteria:
-- Dietary Restriction: ${diet || 'None'}
-- Max Calorie Target: ${calories || 'Any'} calories per meal
-- Current Mood/Energy Vibe: ${mood || 'Energetic / Seeking adventure'}
-- Allergens: ${allergyPhrase}
+      const userPrompt = `Curate 3 authentic Indian gourmet meals fitting:
+- Dietary Choice: ${diet || 'Any (Balanced Indian Dawat)'}
+- Target Calories: ${calories || 'Standard hearty meal'} cal
+- Mood / Craving: ${mood || 'Comforting & Soul-Satisfying'}
+- Allergens/Exclusions: ${allergyPhrase}
 
-Ensure the creations sound incredibly gourmet, like something from an award-winning boutique restaurant.
-Include custom names, realistic prices, detailed mouth-watering descriptions, exact counts for calories, prep times, matching tags, and specific remarks explaining why it matches their mood/diet.`;
+Ensure prices are realistic in Indian Rupees (e.g., ₹249 to ₹499). Return STRICT JSON.`;
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.5-flash',
-        contents: prompt,
-        config: {
-          systemInstruction: 'You output responses STRICTLY conforming to the requested schema. Return high-quality, delicious gourmet meal recommendations.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              recommendations: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING, description: "Generate a unique ID starting with 'ai-plan-'" },
-                    name: { type: Type.STRING, description: "The gourmet dish name" },
-                    price: { type: Type.NUMBER, description: "A realistic price in USD, usually between $11.99 and $24.99" },
-                    description: { type: Type.STRING, description: "A high-end mouth watering description including premium ingredients" },
-                    calories: { type: Type.INTEGER, description: "Accurate estimation of calorie count" },
-                    rating: { type: Type.NUMBER, description: "Boutique rating out of 5, e.g., 4.9" },
-                    prepTime: { type: Type.INTEGER, description: "Estimated cooking time in minutes" },
-                    tags: { type: Type.ARRAY, items: { type: Type.STRING }, description: "Dietary and flavor tags like Gluten-Free, High-Protein, Warm" },
-                    ingredients: { type: Type.ARRAY, items: { type: Type.STRING }, description: "Core list of ingredients used in this dish" },
-                    remarks: { type: Type.STRING, description: "Empathetic, charming chef remark explaining how this matches their mood and dietary needs" }
-                  },
-                  required: ['id', 'name', 'price', 'description', 'calories', 'rating', 'prepTime', 'tags', 'ingredients', 'remarks']
-                }
-              }
+      const jsonSchemaGemini = {
+        type: Type.OBJECT,
+        properties: {
+          recommendations: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                id: { type: Type.STRING },
+                name: { type: Type.STRING },
+                price: { type: Type.NUMBER },
+                description: { type: Type.STRING },
+                calories: { type: Type.INTEGER },
+                rating: { type: Type.NUMBER },
+                prepTime: { type: Type.INTEGER },
+                tags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                ingredients: { type: Type.ARRAY, items: { type: Type.STRING } },
+                remarks: { type: Type.STRING },
+              },
+              required: ['id', 'name', 'price', 'description', 'calories', 'rating', 'prepTime', 'tags', 'ingredients', 'remarks'],
             },
-            required: ['recommendations']
-          }
-        }
+          },
+        },
+        required: ['recommendations'],
+      };
+
+      const rawResponse = await executeAICall({
+        systemPrompt,
+        userPrompt,
+        jsonSchemaGemini,
       });
 
-      const jsonStr = response.text || '{}';
-      res.json(JSON.parse(jsonStr));
+      const parsed = extractJson(rawResponse);
+      res.json(parsed);
     } catch (error: any) {
       console.error('Error in /api/gemini/plan:', error);
-      res.status(500).json({ error: error.message || 'Gemini processing failed' });
+      res.status(500).json({ error: error.message || 'Bawarchi meal plan generation failed' });
     }
-  });
+  };
 
-  // API 3: The AI Chef Atelier (Dynamic custom single recipe invention)
-  app.post('/api/gemini/recipe', async (req: Request, res: Response) => {
+  app.post('/api/gemini/plan', handleMealPlan);
+  app.post('/api/ai/plan', handleMealPlan);
+
+  // API 3: Desi Recipe Atelier (Custom recipe invented by Khansama)
+  const handleRecipeAtelier = async (req: Request, res: Response) => {
     const { ingredients, cookingStyle, dietaryLimit } = req.body;
 
     try {
-      const ai = getGeminiClient();
-      const prompt = `Invent an entirely customized chef dish from seed request inputs.
-Remember to highly encourage, present, and allow authentic and modern Indian dishes, spices, and ingredients (such as roasted paneer, chicken tikka, rich butter makhani sauces, cumin-coriander tandoor spices, and ginger juliennes) as pristine options in your creations when appropriate.
+      const systemPrompt = `You are the Royal Khansama (Master Chef) at Dawat Gourmet Rasoi.
+You invent custom, authentic Indian delicacies based on whatever ingredients the customer has in their kitchen, or their bespoke culinary craving.
+Formulate a complete, mouth-watering gourmet Indian dish that our kitchen can prepare fresh.
+Return ONLY valid JSON.
 
-Seed inputs:
-- Core desired ingredients (or what is in the fridge): ${ingredients || 'Chef Choice'}
-- Style/Cuisine (e.g., Italian Fusion, Japanese Zen, Ultra-Premium Indian Tandoor): ${cookingStyle || 'Modern Fusion'}
-- Dietary or speed constraints: ${dietaryLimit || 'None'}
+Expected JSON Structure:
+{
+  "recipeName": "Shahi Paneer Mirch Ka Salan Fusion",
+  "description": "Luxurious, descriptive paragraph capturing the aroma of roasted spices, sizzling tadka, and silky gravy.",
+  "price": 289,
+  "calories": 580,
+  "prepTime": 15,
+  "tags": ["Desi Ghee", "Custom Rasoi", "Royal Awadhi"],
+  "ingredients": ["Item 1", "Item 2", "Item 3", "Whole Spices"],
+  "instructions": [
+    "Step 1: Temper whole spices in smoking hot mustard oil or pure desi ghee.",
+    "Step 2: Slow-simmer the gravy till oil separates (bhuna step).",
+    "Step 3: Garnish with fresh ginger juliennes and crushed roasted kasuri methi."
+  ],
+  "secretChefTip": "Ustaad Khansama secret tip on getting the perfect aromatic bhuna and velvety consistency."
+}`;
 
-Come up with a beautiful culinary name, a mouth-watering description, a realistic ordering price, estimated calories, a secret chef's tip, step-by-step preparation steps, and matching tags.`;
+      const userPrompt = `Craft an authentic, delicious custom Indian recipe from:
+- Primary Ingredients: ${ingredients || 'Chef Choice seasonal vegetables & cottage cheese'}
+- Desired Style / Region: ${cookingStyle || 'Dilli Tandoor / Awadhi Handi Dum'}
+- Dietary Boundaries: ${dietaryLimit || 'None'}
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.5-flash',
-        contents: prompt,
-        config: {
-          systemInstruction: 'You are the Master Chef at GourmetGO AI kitchen. Create a unique custom printable recipe that can actually be ordered.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              recipeName: { type: Type.STRING, description: "An elegant, luxurious name for this custom creation" },
-              description: { type: Type.STRING, description: "Chef description detailing the visual appearance and flavors" },
-              price: { type: Type.NUMBER, description: "Realistic ordering price in USD e.g. 15.99" },
-              calories: { type: Type.INTEGER, description: "Calorie estimate" },
-              prepTime: { type: Type.INTEGER, description: "Prep time in minutes" },
-              tags: { type: Type.ARRAY, items: { type: Type.STRING } },
-              ingredients: { type: Type.ARRAY, items: { type: Type.STRING }, description: "Core ingredients list" },
-              instructions: { 
-                type: Type.ARRAY, 
-                items: { type: Type.STRING }, 
-                description: "3 to 5 realistic gourmet culinary steps of preparation" 
-              },
-              secretChefTip: { type: Type.STRING, description: "An exclusive professional chef advice regarding temperature, timing or a plating trick" }
-            },
-            required: ['recipeName', 'description', 'price', 'calories', 'prepTime', 'tags', 'ingredients', 'instructions', 'secretChefTip']
-          }
-        }
+Return realistic price in Indian Rupees (₹199 - ₹449) and STRICT JSON.`;
+
+      const jsonSchemaGemini = {
+        type: Type.OBJECT,
+        properties: {
+          recipeName: { type: Type.STRING },
+          description: { type: Type.STRING },
+          price: { type: Type.NUMBER },
+          calories: { type: Type.INTEGER },
+          prepTime: { type: Type.INTEGER },
+          tags: { type: Type.ARRAY, items: { type: Type.STRING } },
+          ingredients: { type: Type.ARRAY, items: { type: Type.STRING } },
+          instructions: { type: Type.ARRAY, items: { type: Type.STRING } },
+          secretChefTip: { type: Type.STRING },
+        },
+        required: ['recipeName', 'description', 'price', 'calories', 'prepTime', 'tags', 'ingredients', 'instructions', 'secretChefTip'],
+      };
+
+      const rawResponse = await executeAICall({
+        systemPrompt,
+        userPrompt,
+        jsonSchemaGemini,
       });
 
-      const jsonStr = response.text || '{}';
-      res.json(JSON.parse(jsonStr));
+      const parsed = extractJson(rawResponse);
+      res.json(parsed);
     } catch (error: any) {
       console.error('Error in /api/gemini/recipe:', error);
-      res.status(500).json({ error: error.message || 'Gemini processing failed' });
+      res.status(500).json({ error: error.message || 'Rasoi custom recipe creation failed' });
     }
-  });
+  };
 
-  // API 4: Cravebot AI Helper Chat
-  app.post('/api/gemini/chat', async (req: Request, res: Response) => {
+  app.post('/api/gemini/recipe', handleRecipeAtelier);
+  app.post('/api/ai/recipe', handleRecipeAtelier);
+
+  // API 4: Bawarchi AI Concierge Chat (Chatbot)
+  const handleChat = async (req: Request, res: Response) => {
     const { messages } = req.body;
 
     try {
-      const ai = getGeminiClient();
+      const formattedHistory = (messages || [])
+        .map((msg: any) => `${msg.sender === 'user' ? 'Customer' : 'Bawarchi AI'}: ${msg.text}`)
+        .join('\n');
 
-      // Format current history for context
-      const formattedHistory = messages.map((msg: any) => {
-        return `${msg.sender === 'user' ? 'User' : 'Assistant (Cravebot)'}: ${msg.text}`;
-      }).join('\n');
+      const systemPrompt = `You are "Ustaad Bawarchi", the warm, witty, and master culinary concierge at Dawat Gourmet Rasoi.
+You speak like a genuine, hospitable Indian food connoisseur who treats guests with "Atithi Devo Bhava" (guests are god).
+You have encyclopedic knowledge of:
+- Hyderabadi & Lucknowi Dum Biryanis
+- Old Delhi Butter Chicken & Dal Makhani (Bukhara style)
+- Street Chaats (Juhu Pav Bhaji, Chandni Chowk Dahi Bhalla, Kathi Rolls)
+- Pure Vegetarian (Shakahari) & Jain culinary adjustments (no onion, no garlic)
+- Indian Breads (Amritsari Garlic Naan, Laccha Paratha, Tandoori Roti)
+- Traditional Mithai (Kesariya Rasmalai, Gulab Jamun with Rabdi)
+- Refreshing Desi Coolers (Kulhad Mango Lassi, Masala Chai, Nimbu Shikanji)
 
-      const systemInstruction = `You are Cravebot, a charming, witty, and deeply knowledgeable AI foodie assistant at "AI Food Delivery" app.
-You help users explore our menu and make smart lifestyle choices.
+Here is our current authentic Rasoi Menu for direct reference:
+${JSON.stringify(GOURMET_MENU.map(i => ({ id: i.id, name: i.name, price: i.price, category: i.category, veg: i.isVegetarian, spice: i.spiceLevel, tags: i.tags })), null, 2)}
 
-Here is our current Gourmet Menu for reference:
-${JSON.stringify(GOURMET_MENU, null, 2)}
+Instructions:
+1. Warmly assist the customer. Give genuine pairing advice (e.g. recommend Garlic Naan or Jeera Rice with Dal Makhani, or Burani Raita with Biryani).
+2. If their craving matches items from our menu, include their exact IDs in "suggestedItemIds".
+3. If they ask for something special not on the menu, formulate a custom Indian creation in "suggestedCustomItem".
+4. Keep the text engaging, mouth-watering, respectful, using natural Indian phrases warmly (Namaste, Garma-garam, Lajawaab, Shahi Dawat).
+5. Output MUST be valid JSON.
 
-Your goals:
-1. Answer food questions, suggest item pairings, discuss health criteria (e.g., keto, celiac safe), and crack a food joke when appropriate.
-2. If the user likes something from our Gourmet Menu, suggest they add it. Keep your tone helpful, elegant, and modern.
-3. If they describe a craving you can fulfill from our standard menu, include the matches in the "suggestedItemIds" array (array of string IDs).
-4. If they desire something totally unique, you can invent a dedicated custom gourmet dish in "suggestedCustomItem" that they can order on the spot! Do not build a custom item unless suitable.
+Expected JSON Structure:
+{
+  "reply": "Markdown formatted reply with warm suggestions and pairings",
+  "suggestedItemIds": ["biryani-hyd-chicken", "curry-dal-makhani"],
+  "suggestedCustomItem": null
+}`;
 
-Output MUST STRICTLY follow the provided JSON schema. Keep explanations scannable, engaging, and in friendly Markdown (e.g. bold terms, bullet points) in the "reply" field.`;
+      const userPrompt = `Conversation History:\n${formattedHistory}\n\nRespond as Ustaad Bawarchi with helpful recommendations and pairings:`;
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.5-flash',
-        contents: `Chat History:\n${formattedHistory}\n\nProvide the next helpful, warm response:`,
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: {
+      const jsonSchemaGemini = {
+        type: Type.OBJECT,
+        properties: {
+          reply: { type: Type.STRING },
+          suggestedItemIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+          suggestedCustomItem: {
             type: Type.OBJECT,
             properties: {
-              reply: { type: Type.STRING, description: "A beautifully composed markdown response to the user's chat input" },
-              suggestedItemIds: { 
-                type: Type.ARRAY, 
-                items: { type: Type.STRING },
-                description: "Array of matching GOURMET_MENU item IDs mentioned or suitable for recommendation"
-              },
-              suggestedCustomItem: {
-                type: Type.OBJECT,
-                properties: {
-                  name: { type: Type.STRING },
-                  price: { type: Type.NUMBER },
-                  description: { type: Type.STRING },
-                  calories: { type: Type.INTEGER },
-                  prepTime: { type: Type.INTEGER },
-                  tags: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  ingredients: { type: Type.ARRAY, items: { type: Type.STRING }, description: "Core ingredients of the recommended dish" }
-                },
-                required: ['name', 'price', 'description', 'calories', 'prepTime', 'tags', 'ingredients'],
-                description: "Optional custom invented dish if they want outside menu items"
-              }
+              name: { type: Type.STRING },
+              price: { type: Type.NUMBER },
+              description: { type: Type.STRING },
+              calories: { type: Type.INTEGER },
+              prepTime: { type: Type.INTEGER },
+              tags: { type: Type.ARRAY, items: { type: Type.STRING } },
+              ingredients: { type: Type.ARRAY, items: { type: Type.STRING } },
             },
-            required: ['reply']
-          }
-        }
+            required: ['name', 'price', 'description', 'calories', 'prepTime', 'tags', 'ingredients'],
+          },
+        },
+        required: ['reply'],
+      };
+
+      const rawResponse = await executeAICall({
+        systemPrompt,
+        userPrompt,
+        jsonSchemaGemini,
       });
 
-      const jsonStr = response.text || '{}';
-      res.json(JSON.parse(jsonStr));
+      const parsed = extractJson(rawResponse);
+      res.json(parsed);
     } catch (error: any) {
       console.error('Error in /api/gemini/chat:', error);
-      res.status(500).json({ error: error.message || 'Gemini processing failed' });
+      res.status(500).json({ error: error.message || 'Bawarchi chat session failed' });
     }
-  });
+  };
 
-  // Hot HMR settings and static routes
+  app.post('/api/gemini/chat', handleChat);
+  app.post('/api/ai/chat', handleChat);
+
+  // Dev vs Production static asset serving
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -230,13 +404,13 @@ Output MUST STRICTLY follow the provided JSON schema. Keep explanations scannabl
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
-    app.get('*', (req: Request, res: Response) => {
+    app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`AI Food Delivery Server booted on http://localhost:${PORT}`);
+    console.log(`Dawat Gourmet Rasoi Server online on http://0.0.0.0:${PORT} (AI Provider: ${getAIConfig().provider})`);
   });
 }
 
